@@ -64,6 +64,108 @@ def calculate_binary_metrics(TP, FP, FN, TN):
 
     return precision, recall, f1_score, f2_score, accuracy, specificity
 
+class _RowCells:
+    """Adds derived cells to one row of `compare_results_all`.
+
+    `set(key, value)` leaves the row exactly as `row[key] = value` would, but a pandas Series
+    takes a new key by being rebuilt, which costs time proportional to its width. So new
+    cells are held back and appended in one step (`finish`, or earlier when something has to
+    be written straight to the row), keeping the cost of a cell independent of how wide the
+    row already is.
+
+    What the row stores for a value depends on the row's dtype: a row of text keeps `None`
+    as NaN and stays text, a row of floats keeps `1` as `1.0`, and the first value that does
+    not fit turns the whole row into objects. `iterrows` picks that dtype per row from the
+    values in it, so it is not a property of the frame. The answer for a plain number or
+    `None` is therefore asked of pandas itself, on a one-cell stand-in for the row, and
+    remembered per (dtype, value) in `casts`, which the caller shares between rows.
+
+    The stand-in is only as good as the claim that the dtype and the value decide the
+    answer. That holds while cells are only ever appended: the row then still contains what
+    gave it its dtype. Once a cell that already exists is overwritten it need not, so from
+    there on every cell of that row is written straight to it.
+    """
+
+    __slots__ = ('row', '_columns', '_casts', '_added', '_pending', '_appending')
+
+    # values whose stored form depends on nothing but the row dtype and the value
+    _MEMOISED_TYPES = (int, float, bool, type(None))
+
+    def __init__(self, row, columns, casts):
+        self.row = row          # every cell set so far that is not in _pending
+        self._columns = columns # the labels `row` came with, as a set
+        self._casts = casts     # (dtype, type, repr) -> (row keeps its dtype, stored value)
+        self._added = set()     # keys set here that `row` did not come with
+        self._pending = {}      # new cells in the order set, already in their stored form
+        # Appending keeps the labels as they are only for a plain index of objects or
+        # strings; any other kind of column index is left to pandas, cell by cell.
+        labels = row.index
+        self._appending = type(labels) is pd.Index and (
+            labels.dtype == object or isinstance(labels.dtype, pd.StringDtype))
+
+    def set(self, key, value):
+        if self._appending and key not in self._added and key not in self._columns:
+            self._added.add(key)
+            if type(value) is list:
+                if self.row.dtype == object:        # an object row stores a list as it is
+                    self._pending[key] = value
+                    return
+            elif type(value) in self._MEMOISED_TYPES:
+                keeps_dtype, stored = self._cast(key, value)
+                if keeps_dtype:
+                    self._pending[key] = stored
+                    return
+            # anything else is a new cell that pandas adds, changing the row's dtype if
+            # the value calls for it
+        else:
+            self._appending = False                 # an existing cell is overwritten
+        self._flush()
+        self.row[key] = value
+
+    def finish(self):
+        """Returns the row with every cell set on it."""
+        self._flush()
+        return self.row
+
+    def _cast(self, key, value):
+        """(whether the row keeps its dtype when `value` is added, the value as stored)"""
+        row = self.row
+        dtype = row.dtype
+        memo_key = (dtype, type(value), repr(value))
+        cast = self._casts.get(memo_key)
+        if cast is None:
+            # The stand-in holds the kind of cell that gives a row this dtype: text for a
+            # text row, and for an object row a cell that is neither text nor missing, which
+            # is what keeps pandas from reading the row as text. For a numeric row the cell
+            # is immaterial. A row of any other dtype gets no stand-in: pandas adds the cell.
+            if isinstance(dtype, pd.StringDtype):
+                stand_in = 'text'
+            elif isinstance(dtype, np.dtype) and dtype.kind in 'Obiuf':
+                stand_in = 0
+            else:
+                stand_in = None
+            cast = (False, None)
+            if stand_in is not None:
+                probe = pd.Series([stand_in], index=row.index[:1], dtype=dtype)
+                probe[key] = value
+                cast = (probe.dtype == dtype, probe.iloc[-1])
+            self._casts[memo_key] = cast
+        return cast
+
+    def _flush(self):
+        if self._pending:
+            row = self.row
+            labels = row.index
+            cells = pd.Series(list(self._pending.values()), dtype=row.dtype, name=row.name)
+            grown = pd.concat([row, cells], ignore_index=True)
+            # Spelled out with the dtype of the existing labels: joining two indexes lets
+            # pandas infer a dtype for the result, which need not be the one they had.
+            grown.index = pd.Index(list(labels) + list(self._pending),
+                                   dtype=labels.dtype, name=labels.name)
+            self.row = grown.__finalize__(row)
+            self._pending = {}
+
+
 def compare_results_all(df, fields, hierarchy={}, comparison_callback=None, raw_text_column_name: str = "raw_text"):
     """ For each case from df calls and for each field from 'fields' compares results with 'Res: '+field
         and adds columns 'Inc: '+field, 'Cor: '+field, 'Mis: '+field, 'Spu: '+field, 'Par: '+field
@@ -115,16 +217,23 @@ def compare_results_all(df, fields, hierarchy={}, comparison_callback=None, raw_
 
     # Create a list to store modified rows
     modified_rows = []
+    # shared by every row's _RowCells
+    columns = frozenset(df.columns)
+    casts = {}
     # Iterate over the rows of the DataFrame
     for i, row in df.iterrows():
+        cells = _RowCells(row, columns, casts)
 
         for field in fields:
-            expected = row[field]
+            # Read through cells.row: it is the row as written so far. A cell still held
+            # back is never one read here: it is not a column of df, as every field is,
+            # and no derived key starts with 'Res: '.
+            expected = cells.row[field]
 
-            if 'Res: ' + field not in row:
+            if 'Res: ' + field not in cells.row:
                 continue
 
-            actual = row['Res: ' + field]
+            actual = cells.row['Res: ' + field]
 
             # Shape already validated up front; None/missing -> no hierarchy for this field.
             field_hierarchy = hierarchy.get(field) or {}
@@ -147,10 +256,10 @@ def compare_results_all(df, fields, hierarchy={}, comparison_callback=None, raw_
                         res['Correct'], res['Partial'], res['Incorrect'], res['Spurious'], res['Missing'], TN_case
                     )
 
-                    row['Precision: ' + field] = precision
-                    row['Recall: ' + field] = recall
-                    row['F1 score: ' + field] = f1_score
-                    row['F2 score: ' + field] = f2_score
+                    cells.set('Precision: ' + field, precision)
+                    cells.set('Recall: ' + field, recall)
+                    cells.set('F1 score: ' + field, f1_score)
+                    cells.set('F2 score: ' + field, f2_score)
 
                     if not field_hierarchy:
                         #we don't want useless columns if no hierarchy for this field anyway
@@ -169,12 +278,12 @@ def compare_results_all(df, fields, hierarchy={}, comparison_callback=None, raw_
                     # None (undefined) when the case was not labeled for this field.
                     # TN is not defined for list fields (see get_metrics).
                     if res['Correct'] is None:
-                        row['TN: ' + field] = None
+                        cells.set('TN: ' + field, None)
                         #row['TN: ' + field + ' items'] = None
                     else:
                         TN_case = 1 if (is_scalar_empty(normalize(expected))
                                         and is_scalar_empty(normalize(actual))) else 0
-                        row['TN: ' + field] = TN_case
+                        cells.set('TN: ' + field, TN_case)
                         # a TN case has no extracted item: the matched "item" is the
                         # no-information marker itself therefore pointless to add
                         # row['TN: ' + field + ' items'] = ['-'] if TN_case else []
@@ -183,13 +292,17 @@ def compare_results_all(df, fields, hierarchy={}, comparison_callback=None, raw_
             for key, value in res.items():
                 # Create a new column in the DataFrame using the key
                 # Assign the corresponding value to the column
-                row[key[:3] + ': ' + field] = value
+                cells.set(key[:3] + ': ' + field, value)
 
             # Iterate over the key-value pairs in the result items dictionary
             for key, value in res_items.items():
                 # Create a new column in the DataFrame using the key
                 # Assign the corresponding value to the column
-                row[key[:3] + ': ' + field + ' items'] = value
+                cells.set(key[:3] + ': ' + field + ' items', value)
+
+        # The callback gets the finished row: the input columns followed by every cell
+        # derived above. It may read it, overwrite cells and add its own.
+        row = cells.finish()
 
         if comparison_callback:
             comparison_callback(row, i, raw_text_column_name)
