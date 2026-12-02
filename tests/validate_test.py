@@ -1329,158 +1329,53 @@ def test_validate_field_partly_scored_by_comparison_callback():
 
 # --- a source with no rows -------------------------------------------------------------------
 
-_SCALAR_COLUMNS = ['Cor: dose', 'Inc: dose', 'Mis: dose', 'Spu: dose', 'TN: dose',
-                   'Cor: dose items', 'Inc: dose items', 'Mis: dose items', 'Spu: dose items']
-
-
 def _no_rows(columns=('dose', 'Res: dose')):
     return pd.DataFrame(columns=list(columns))
 
 
-@pytest.mark.parametrize('fields', [['dose'], None], ids=['given fields', 'inferred fields'])
-def test_validate_source_without_rows(fields):
-    """A source with no rows is scored like any other: the results have the columns a case
-    gets and no rows, and the field has zero labeled cases, zero counts and no score."""
-    res_df, metrics_df = v.validate(_no_rows(), fields, None)
-
-    assert len(res_df) == 0
-    assert list(res_df.columns) == ['dose', 'Res: dose'] + _SCALAR_COLUMNS
-    assert metrics_df.to_csv(index=False).splitlines() == [
-        'field,labeled cases,field-present cases,TN,cor,inc,mis,spu',
-        'exceptions,0,,,,,,',
-        'dose,0,0.0,0.0,0.0,0.0,0.0,0.0',
-    ]
+_NO_ROWS = 'source_df has no rows, so the following fields have no rows to score: '
 
 
-def test_validate_source_without_rows_matches_a_source_without_labels():
-    """No rows give the columns, in results and metrics, and the field's metrics that rows
-    without a label give."""
-    res_df, metrics_df = v.validate(_no_rows(), ['dose'], None)
-    unlabelled_res_df, unlabelled_metrics_df = v.validate(
-        pd.DataFrame({'dose': [None, None], 'Res: dose': ['x', None]}), ['dose'], None)
-
-    assert list(res_df.columns) == list(unlabelled_res_df.columns)
-    assert list(metrics_df.columns) == list(unlabelled_metrics_df.columns)
-    assert metrics_df.to_csv(index=False).splitlines()[2] == unlabelled_metrics_df.to_csv(index=False).splitlines()[2]
-    assert metrics_df['labeled cases'].tolist() == [0, 0]
-    assert unlabelled_metrics_df['labeled cases'].tolist() == [2, 0]
-
-
-def test_validate_source_without_rows_writes_its_files(tmp_path):
-    """The files are written: the results hold the header alone."""
-    source_df = pd.DataFrame(columns=['dose', 'Res: dose'], index=pd.Index([], name='Case No'))
-
-    v.validate(source_df, ['dose'], None, output_folder=str(tmp_path), file_prefix='run')
-
-    assert sorted(f.name for f in tmp_path.iterdir()) == ['run metrics.csv', 'run results.csv']
-    assert (tmp_path / 'run results.csv').read_text(encoding='utf-8').splitlines() == [
-        'Case No,dose,Res: dose,' + ','.join(_SCALAR_COLUMNS),
-    ]
-    assert (tmp_path / 'run metrics.csv').read_text(encoding='utf-8').splitlines() == [
-        'field,labeled cases,field-present cases,TN,cor,inc,mis,spu',
-        'exceptions,0,,,,,,',
-        'dose,0,0.0,0.0,0.0,0.0,0.0,0.0',
-    ]
+@pytest.mark.parametrize('columns, fields, comparison_callback, named', [
+    (['dose', 'Res: dose'], ['dose'], None, "['dose']"),
+    (['dose', 'Res: dose'], None, None, "['dose']"),
+    (['dose', 'Res: dose', 'site', 'Res: site'], ['dose', 'site'], None, "['dose', 'site']"),
+    (['dose', 'Res: dose'], ['dose'], lambda row, i, raw_text_column_name: None, "['dose']"),
+], ids=['one field', 'inferred fields', 'two fields', 'with comparison_callback'])
+def test_validate_source_without_rows(columns, fields, comparison_callback, named):
+    """A source with no rows is reported by naming the fields that have no rows to score."""
+    with pytest.raises(ValueError) as error:
+        v.validate(_no_rows(columns), fields, None, comparison_callback=comparison_callback)
+    assert str(error.value) == _NO_ROWS + named
 
 
-def test_validate_source_without_rows_keeps_index_dtypes_and_field_kinds():
-    """The input columns keep their dtype and the index its name; a boolean field gets the
-    binary counts and a field with a hierarchy its 'Par: ' columns."""
-    source_df = pd.DataFrame({
-        'dose': pd.Series([], dtype='float32'), 'Res: dose': pd.Series([], dtype='float64'),
-        'flag': pd.Series([], dtype=bool), 'Res: flag': pd.Series([], dtype=bool),
-    }, index=pd.Index([], name='Case No', dtype='int64'))
-
-    res_df, metrics_df = v.validate(source_df, ['dose', 'flag'], None, hierarchy={'dose': {'a': 'b'}})
-
-    assert list(res_df.columns) == [
-        'dose', 'Res: dose', 'Cor: dose', 'Inc: dose', 'Mis: dose', 'Spu: dose', 'Par: dose', 'TN: dose',
-        'Cor: dose items', 'Inc: dose items', 'Mis: dose items', 'Spu: dose items', 'Par: dose items',
-        'flag', 'Res: flag', 'TP: flag', 'FP: flag', 'FN: flag', 'TN: flag',
-    ]
-    assert [str(res_df[c].dtype) for c in source_df.columns] == ['float32', 'float64', 'bool', 'bool']
-    assert res_df.index.name == 'Case No' and str(res_df.index.dtype) == 'int64' and len(res_df) == 0
-    assert metrics_df.to_csv(index=False).splitlines() == [
-        'field,labeled cases,field-present cases,TP,TN,FP,FN,cor,inc,mis,spu,par',
-        'exceptions,0,,,,,,,,,,',
-        'dose,0,0.0,,0.0,,,0.0,0.0,0.0,0.0,0.0',
-        'flag,0,0.0,0.0,0.0,0.0,0.0,,,,,',
-    ]
-
-
-@pytest.mark.parametrize('max_workers, use_threads', [(1, True), (2, True)])
-def test_validate_source_without_rows_with_structure_callback(max_workers, use_threads):
-    """With a structure_callback, which is not called: each field gets its 'Res: ' column
-    and the results the system columns of a processed case."""
+def test_validate_source_without_rows_is_reported_before_structuring_and_writing(tmp_path):
+    """With a structure_callback too: it is not called, and no file or folder is written."""
     calls = []
+    output_folder = tmp_path / 'out'
 
     def structure_callback(row, i, raw_text_column_name):
         calls.append(i)
         return {'dose': 'x'}, {}
 
-    res_df, metrics_df = v.validate(_no_rows(['raw_text', 'dose']), ['dose'], structure_callback,
-                                    max_workers=max_workers, use_threads=use_threads)
-
+    with pytest.raises(ValueError) as error:
+        v.validate(_no_rows(['raw_text', 'dose']), ['dose'], structure_callback,
+                   output_folder=str(output_folder), file_prefix='run')
+    assert str(error.value) == _NO_ROWS + "['dose']"
     assert calls == []
-    assert len(res_df) == 0
-    assert list(res_df.columns) == ['raw_text', 'dose', 'Res: dose'] + _SCALAR_COLUMNS + [
-        'Sys: exception', 'Sys: time taken']
-    assert metrics_df.to_csv(index=False).splitlines() == [
-        'field,labeled cases,field-present cases,TN,cor,inc,mis,spu',
-        'exceptions,0,0,,,,,',
-        'dose,0,0,0.0,0.0,0.0,0.0,0.0',
-    ]
+    assert not output_folder.exists()
 
 
-def test_validate_source_without_rows_with_comparison_callback():
-    """The comparison_callback is not called either, so a field only it would create or
-    score has zero labeled cases and no counts."""
-    calls = []
-
-    res_df, metrics_df = v.validate(
-        _no_rows(['dose', 'Res: dose', 'Res: spans']), ['dose', 'spans'], None,
-        comparison_callback=lambda row, i, raw_text_column_name: calls.append(i),
-        derived_fields=['spans'])
-
-    assert calls == []
-    assert list(res_df.columns) == ['dose', 'Res: dose'] + _SCALAR_COLUMNS + ['Res: spans']
-    assert metrics_df.to_csv(index=False).splitlines() == [
-        'field,labeled cases,field-present cases,TN,cor,inc,mis,spu',
-        'exceptions,0,,,,,,',
-        'dose,0,0.0,0.0,0.0,0.0,0.0,0.0',
-        'spans,0,0.0,,,,,',
-    ]
-
-
-@pytest.mark.parametrize('columns, fields, drop_columns, structure_callback, message', [
-    (['dose', 'Res: dose'], ['ghost'], [], None, r"fields are missing from source_df: \['ghost'\]"),
-    (['dose'], ['dose'], [], None, r"result columns must be present in source_df: \['Res: dose'\]"),
-    (['dose', 'dose', 'Res: dose'], ['dose'], [], None, r"Please remove duplicate column names: \['dose'\]"),
-    (['raw_text', 'dose'], ['dose'], ['Res: dose'], lambda row, i, raw_text_column_name: ({'dose': 'x'}, {}),
-     r"have no result column to score: \['dose'\]"),
-], ids=['missing field', 'missing result column', 'duplicate columns', 'result column dropped'])
-def test_validate_source_without_rows_still_reports_mistakes(columns, fields, drop_columns, structure_callback, message):
-    """The checks on columns and fields do not depend on the source having rows."""
-    with pytest.raises(ValueError, match=message):
-        v.validate(pd.DataFrame(columns=columns), fields, structure_callback, drop_columns=drop_columns)
-
-
-def test_compare_results_all_and_get_metrics_without_rows():
-    """Called directly: compare_results_all keeps the input columns and adds those of a
-    scored field, a field without a 'Res: ' column is left as it is, and get_metrics
-    aggregates either frame."""
-    res_df = v.compare_results_all(_no_rows(['note', 'dose', 'Res: dose', 'site']), ['dose', 'site'])
-
-    assert len(res_df) == 0
-    assert list(res_df.columns) == ['note', 'site', 'dose', 'Res: dose'] + _SCALAR_COLUMNS
-    assert v.get_metrics(res_df, ['dose', 'site']).to_csv(index=False).splitlines() == [
-        'field,labeled cases,field-present cases,TN,cor,inc,mis,spu',
-        'exceptions,0,,,,,,',
-        'dose,0,0.0,0.0,0.0,0.0,0.0,0.0',
-        'site,0,0.0,,,,,',
-    ]
-    assert v.get_metrics(_no_rows(), ['dose']).to_csv(index=False).splitlines() == [
-        'field,labeled cases,field-present cases',
-        'exceptions,0,',
-        'dose,0,0.0',
-    ]
+@pytest.mark.parametrize('columns, fields, kwargs, error_type, message', [
+    (['dose', 'Res: dose'], ['ghost'], {}, ValueError, r"fields are missing from source_df: \['ghost'\]"),
+    (['dose'], ['dose'], {}, ValueError, r"result columns must be present in source_df: \['Res: dose'\]"),
+    (['dose', 'dose', 'Res: dose'], ['dose'], {}, ValueError, r"Please remove duplicate column names: \['dose'\]"),
+    (['note'], None, {}, ValueError, "Cannot infer fields"),
+    (['dose', 'Res: dose'], ['dose'], {'derived_fields': ['dose']}, ValueError, "require a comparison_callback"),
+    (['dose', 'Res: dose'], ['dose'], {'derived_fields': 'dose'}, TypeError, "derived_fields must be a collection"),
+], ids=['missing field', 'missing result column', 'duplicate columns', 'no field to infer',
+        'derived field without callback', 'derived_fields as a string'])
+def test_validate_source_without_rows_reports_other_mistakes_first(columns, fields, kwargs, error_type, message):
+    """A mistake in the columns or the fields is reported whether or not the source has rows."""
+    with pytest.raises(error_type, match=message):
+        v.validate(_no_rows(columns), fields, None, **kwargs)
