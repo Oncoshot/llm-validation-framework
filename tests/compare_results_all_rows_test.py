@@ -1,37 +1,51 @@
 """How `compare_results_all` puts the cells it derives onto each row.
 
-The derived cells (`Cor: `, `TN: `, `... items`, `Precision: `, ...) are defined as what
-`row[key] = value` leaves on the pandas row, one key after another, in the order the fields
-are compared. That definition is not as plain as it reads: the row `iterrows` yields takes
-its dtype from the values in that one row, and the dtype decides how a value is stored (a
-row of text keeps `None` as NaN, a row of floats keeps `1` as `1.0`), which in turn decides
-the dtype of the result column. These tests pin that outcome, the row a
-`comparison_callback` receives, and the cost of producing both.
+The derived cells (`Cor: `, `TN: `, `... items`, `Precision: `, ...) are set one after another
+in the order the fields are compared, a key that already exists being overwritten where it
+stands, exactly as `row[key] = value` would do on the pandas row. What differs from writing
+them to the pandas row is how a value is represented: the row is built once, from the values
+as they were set, so a count stays an `int` and the `None` of an undefined `... items` cell
+stays `None`, where a pandas row stores what its dtype allows (a row of floats keeps `1` as
+`1.0`, a row of text keeps `None` as NaN). An undefined count is NaN either way. The tests
+compare with key-by-key assignment up to that representation, and pin what does not depend
+on it: column names and order, the index, the row a `comparison_callback` receives, the
+metrics, which cells are missing, the files written, and the cost of producing all of it.
 """
+import csv
+import io
 import math
 import random
+import re
 
+import numpy as np
 import pandas as pd
 import pytest
 
 import llmvalidate.validation as v
 
 
-class _KeyByKeyCells:
-    """Reference for `validation._RowCells`: every cell is written with `row[key] = value`.
+class _KeyByKeyRow(pd.Series):
+    """A row on which `compare_results_all` writes every cell with `row[key] = value`.
 
-    This is the definition of the result, so it is what the real implementation is compared
-    against. It is not usable in its place: each new key rebuilds the row.
+    The function collects the cells of a row in what `row.to_dict()` returns. Here that is
+    the row itself, so each cell is assigned to the pandas row, which is the reference the
+    results are compared against. It is not usable in its place: each new key rebuilds the
+    row.
     """
 
-    def __init__(self, row, columns, casts):
-        self.row = row
+    def to_dict(self):
+        return self
 
-    def set(self, key, value):
-        self.row[key] = value
 
-    def finish(self):
-        return self.row
+def _key_by_key(patched):
+    """Makes `compare_results_all` assign cells to the pandas row, while `patched` lasts."""
+    iterrows = pd.DataFrame.iterrows
+
+    def rows(self):
+        for i, row in iterrows(self):
+            yield i, _KeyByKeyRow(row)
+
+    patched.setattr(pd.DataFrame, 'iterrows', rows)
 
 
 def _cell(x):
@@ -41,6 +55,24 @@ def _cell(x):
     if isinstance(x, list):
         return 'list:[' + ', '.join(_cell(e) for e in x) + ']'
     return f'{type(x).__name__}:{x!r}'
+
+
+def _value(x, items=False):
+    """A cell up to how it is represented: a number is the same number as an int, a float or
+    a numpy scalar, NaN included. In an `items` cell, which holds a list or nothing, `None`
+    and NaN are the same nothing; anywhere else they stay distinct. Anything else, and the
+    difference between a number and a boolean, is kept as `_cell` has it."""
+    if isinstance(x, list):
+        return 'list:[' + ', '.join(_value(e) for e in x) + ']'
+    if isinstance(x, float) and math.isnan(x):
+        return 'nothing' if items else 'number:nan'
+    if x is None and items:
+        return 'nothing'
+    if isinstance(x, (bool, np.bool_)):
+        return f'bool:{bool(x)!r}'
+    if isinstance(x, (int, float, np.number)):
+        return f'number:{float(x)!r}'
+    return _cell(x)
 
 
 def _frame_signature(df):
@@ -56,15 +88,30 @@ def _frame_signature(df):
     }
 
 
+def _holds_items(label):
+    return isinstance(label, str) and label.endswith(' items')
+
+
+def _results_signature(df):
+    """A results frame up to how its cells are represented (see `_value`): column names and
+    order, the index, and every cell's value."""
+    return {
+        'columns': [_cell(c) for c in df.columns],
+        'index': [_cell(i) for i in df.index],
+        'index dtype': (str(df.index.dtype), df.index.name),
+        'cells': {str(c): [_value(x, _holds_items(c)) for x in df.iloc[:, n].tolist()]
+                  for n, c in enumerate(df.columns)},
+    }
+
+
 def _row_signature(row):
-    """Everything a comparison_callback can observe of the row it is handed."""
+    """What a comparison_callback can observe of the row it is handed, up to how the cells
+    are represented (see `_value`)."""
     return {
         'type': type(row).__name__,
-        'dtype': str(row.dtype),
         'name': _cell(row.name),
         'labels': [_cell(k) for k in row.index],
-        'labels index': (type(row.index).__name__, str(row.index.dtype), row.index.name),
-        'cells': [_cell(x) for x in row.tolist()],
+        'cells': [_value(x, _holds_items(k)) for k, x in zip(row.index, row.tolist())],
         'attrs': dict(row.attrs),
     }
 
@@ -88,9 +135,8 @@ def _recording_callback(seen, mutate):
     return callback
 
 
-def _outcome(make_frame, fields, hierarchy, callback_mode, through_validate):
-    """Runs one scoring and returns everything observable about it, errors included."""
-    df = make_frame()
+def _outcome(df, fields, hierarchy, callback_mode, through_validate):
+    """Runs one scoring of `df` and returns everything observable about it, errors included."""
     seen = []
     callback = None if callback_mode is None else _recording_callback(seen, mutate=callback_mode == 'mutate')
     outcome = {'seen by callback': seen}
@@ -100,7 +146,7 @@ def _outcome(make_frame, fields, hierarchy, callback_mode, through_validate):
             outcome['metrics'] = _frame_signature(metrics)
         else:
             results = v.compare_results_all(df, fields, hierarchy=hierarchy, comparison_callback=callback)
-        outcome['results'] = _frame_signature(results)
+        outcome['results'] = _results_signature(results)
     except Exception as e:
         outcome['error'] = (type(e).__name__, str(e))
     outcome['input afterwards'] = _frame_signature(df)
@@ -109,18 +155,20 @@ def _outcome(make_frame, fields, hierarchy, callback_mode, through_validate):
 
 def _assert_same_as_key_by_key(monkeypatch, make_frame, fields, hierarchy={}, callback_mode=None,
                                through_validate=False):
-    actual = _outcome(make_frame, fields, hierarchy, callback_mode, through_validate)
+    # both frames are made before the reference is switched on, so both runs get the same input
+    df, same_df = make_frame(), make_frame()
+    actual = _outcome(df, fields, hierarchy, callback_mode, through_validate)
     with monkeypatch.context() as patched:
-        patched.setattr(v, '_RowCells', _KeyByKeyCells)
-        expected = _outcome(make_frame, fields, hierarchy, callback_mode, through_validate)
+        _key_by_key(patched)
+        expected = _outcome(same_df, fields, hierarchy, callback_mode, through_validate)
     assert actual == expected
 
 
 # --- frames whose rows start out with different dtypes ---------------------------------
 
 def _text_frame():
-    """Text only. Under pandas 3 such rows are `str` rows, where an unlabelled first field
-    leaves NaN (not None) in the leading derived cells of that row."""
+    """Text only. Under pandas 3 such rows are `str` rows: assigned to one, the `None` of an
+    unlabelled field is kept as NaN."""
     return pd.DataFrame({
         'raw_text': ['t0', 't1', 't2', 't3', 't4', 't5'],
         'site':       [None,  'lung', '-',   'Lung', None, 'colon'],
@@ -253,9 +301,9 @@ _CASES = {
 @pytest.mark.parametrize('case', _CASES)
 def test_rows_match_key_by_key_assignment(monkeypatch, case, callback_mode):
     """For every kind of row, the result frame and the row handed to the comparison_callback
-    are exactly what key-by-key assignment produces: same columns in the same order, same
-    index, same dtypes, same cell types (None vs NaN, 1 vs 1.0), same CSV text, and the same
-    error where one is raised."""
+    are what key-by-key assignment produces, up to how a cell is represented (None or NaN,
+    1 or 1.0): same columns in the same order, same index, same cell values, the same input
+    frame afterwards, and the same error where one is raised."""
     make_frame, fields, hierarchy = _CASES[case]
     _assert_same_as_key_by_key(monkeypatch, make_frame, fields, hierarchy, callback_mode)
 
@@ -263,7 +311,8 @@ def test_rows_match_key_by_key_assignment(monkeypatch, case, callback_mode):
 @pytest.mark.parametrize('case', ['text', 'text with hierarchy', 'floats', 'ints', 'bools', 'mixed',
                                   'already scored, mixed'])
 def test_validate_matches_key_by_key_assignment(monkeypatch, case):
-    """The same holds end to end: validate returns the same results and metrics frames."""
+    """The same holds end to end, and the metrics frame validate returns is identical in
+    every respect: columns, dtypes, cell types and CSV text."""
     make_frame, fields, hierarchy = _CASES[case]
     _assert_same_as_key_by_key(monkeypatch, make_frame, fields, hierarchy, through_validate=True)
 
@@ -425,20 +474,244 @@ def test_comparison_callback_sees_the_derived_cells_of_its_row():
         0.5, 0.5, 0.5, 0.5,
         1, 1, 1, ['a'], ['b'], ['c'],
     ]]
-    # the case with no label for 'stage' and 'drugs': None for every count and item list,
-    # NaN for the per-case scores (the label cells themselves are skipped: how pandas
+    # the case with no label for 'stage' and 'drugs': NaN for every count and per-case
+    # score, None for every item list (the label cells themselves are skipped: how pandas
     # spells a missing text cell is not this function's doing)
     assert seen['c4'][2][8:] == [_cell(x) for x in [
         0, 1, 0, 0,
-        None, None, None, None, None, None,
+        _NAN, _NAN, _NAN, _NAN, _NAN, _NAN,
         None, None, None, None, None,
         _NAN, _NAN, _NAN, _NAN,
-        None, None, None, None, None, None,
+        _NAN, _NAN, _NAN, None, None, None,
     ]]
 
     # what the callback wrote is in the result
     assert res_df['Cor: stage'].tolist()[:3] == [0.0, 7.0, 0.0]
     assert res_df['cells seen'].tolist() == [len(expected_labels)] * 4
+
+
+# --- not-applicable cells -----------------------------------------------------------------
+#
+# A cell that does not apply to a case is NaN where it would hold a number (a count or TN
+# for a case with no label, a per-case score with nothing to divide by) and None where it
+# would hold a list (the `items` of such a case). Either way it must be an empty cell in the
+# files and be left out of the sums and means of the metrics, never counted as zero and
+# never written as text.
+
+_NOT_APPLICABLE_AS_TEXT = re.compile(r'nan|none|null|<na>|nat\b', re.IGNORECASE)
+
+
+def _labelled_frame():
+    """Every case labelled (as `bootstrap_CI` requires), with cells that still do not apply:
+    no TN for the list field, and no per-case scores where label and result are both empty."""
+    return pd.DataFrame({
+        'note':       ['n0', 'n1', 'n2', 'n3', 'n4', 'n5'],
+        'site':       ['lung', 'colon', '-', 'lung', '-', 'IIa'],
+        'Res: site':  ['lung', 'liver', '', None, 'lung', 'II'],
+        'drugs':      [['a', 'b'], ['a'], [], [], ['c'], ['a']],
+        'Res: drugs': [['a', 'c'], ['a'], [], ['a'], [], ['a']],
+    })
+
+
+_NOT_APPLICABLE_CASES = {
+    **{case: _CASES[case] for case in ['text', 'text with hierarchy', 'text, nothing labelled', 'floats', 'ints',
+                                       'bools', 'mixed', 'mixed, no hierarchy', 'already scored, mixed']},
+    'text, one field never labelled': (lambda: _text_frame().assign(grade=None), ['site', 'grade', 'stage'], {}),
+    'text with confidence': (lambda: _text_frame().assign(**{'Res: site confidence': ['High', 'Low', 'High', None, 'Low', 'High']}),
+                             ['site', 'grade', 'stage'], {'stage': {'IIa': 'II'}}),
+    'every case labelled': (_labelled_frame, ['site', 'drugs'], {'site': {'IIa': 'II'}}),
+}
+
+
+def _validated_to_files(folder, df, fields, hierarchy, callback_mode):
+    """validate writing its files: (results frame, metrics frame, results text, metrics text)."""
+    callback = None if callback_mode is None else _recording_callback([], mutate=callback_mode == 'mutate')
+    results, metrics = v.validate(df, fields, None, output_folder=str(folder), file_prefix='run',
+                                  hierarchy=hierarchy, comparison_callback=callback)
+    return (results, metrics,
+            (folder / 'run results.csv').read_text(encoding='utf-8'),
+            (folder / 'run metrics.csv').read_text(encoding='utf-8'))
+
+
+@pytest.mark.parametrize('callback_mode', [None, 'mutate'])
+@pytest.mark.parametrize('case', _NOT_APPLICABLE_CASES)
+def test_not_applicable_cells_match_key_by_key_assignment(monkeypatch, tmp_path, case, callback_mode):
+    """Whether a not-applicable cell is held as None or as NaN changes nothing that comes
+    out: the same cells are missing in the results frame, the same cells are empty in the
+    results file and none reads nan / None / <NA>, and the metrics (frame and file) are
+    identical to those key-by-key assignment gives."""
+    make_frame, fields, hierarchy = _NOT_APPLICABLE_CASES[case]
+    df, same_df = make_frame(), make_frame()
+    results, metrics, results_text, metrics_text = _validated_to_files(
+        tmp_path / 'actual', df, fields, hierarchy, callback_mode)
+    with monkeypatch.context() as patched:
+        _key_by_key(patched)
+        expected_results, expected_metrics, expected_results_text, expected_metrics_text = _validated_to_files(
+            tmp_path / 'expected', same_df, fields, hierarchy, callback_mode)
+
+    assert list(results.columns) == list(expected_results.columns)
+    assert results.isna().to_numpy().tolist() == expected_results.isna().to_numpy().tolist()
+
+    rows = list(csv.reader(io.StringIO(results_text)))
+    expected_rows = list(csv.reader(io.StringIO(expected_results_text)))
+    assert rows[0] == expected_rows[0]
+    assert [[cell == '' for cell in row] for row in rows] == [[cell == '' for cell in row] for row in expected_rows]
+    assert any(cell == '' for row in rows[1:] for cell in row) or case in ('ints', 'bools')
+    assert [cell for row in rows[1:] for cell in row if _NOT_APPLICABLE_AS_TEXT.search(cell)] == []
+
+    assert metrics_text == expected_metrics_text
+    assert _frame_signature(metrics) == _frame_signature(expected_metrics)
+    assert [cell for row in csv.reader(io.StringIO(metrics_text)) for cell in row
+            if _NOT_APPLICABLE_AS_TEXT.search(cell)] == []
+
+
+def test_not_applicable_cells_are_written_empty(tmp_path):
+    """Text fields only, a case without labels ('c2') and a field no case has a label for
+    ('grade'): the exact files. The unlabelled cells are empty, 'grade' has zero labelled
+    cases and no scores rather than scores of zero, and 'site' and 'stage' are scored on
+    their three labelled cases."""
+    df = pd.DataFrame({
+        'note':        ['n0', 'n1', 'n2', 'n3'],
+        'site':        ['lung', None, '-', 'colon'],
+        'Res: site':   ['lung', 'lung', '', 'liver'],
+        'grade':       [None, None, None, None],
+        'Res: grade':  ['low', None, 'high', 'low'],
+        'stage':       ['IIa', None, 'II', '-'],
+        'Res: stage':  ['II', 'II', 'II', '-'],
+    }, index=pd.Index(['c1', 'c2', 'c3', 'c4'], name='Case No'))
+
+    results, metrics, results_text, metrics_text = _validated_to_files(
+        tmp_path, df, ['site', 'grade', 'stage'], {'stage': {'IIa': 'II'}}, None)
+
+    assert results_text.splitlines()[1:] == [
+        "c1,n0,lung,lung,1.0,0.0,0.0,0.0,0.0,['lung'],[],[],[],,low,,,,,,,,,,IIa,II,0.0,0.0,0.0,0.0,1.0,0.0,[],[],[],[],['iia']",
+        "c2,n1,,lung,,,,,,,,,,,,,,,,,,,,,,II,,,,,,,,,,,",
+        "c3,n2,-,,0.0,0.0,0.0,0.0,1.0,[],[],[],[],,high,,,,,,,,,,II,II,1.0,0.0,0.0,0.0,0.0,0.0,['ii'],[],[],[],[]",
+        "c4,n3,colon,liver,0.0,1.0,0.0,0.0,0.0,[],['liver'],[],[],,low,,,,,,,,,,-,-,0.0,0.0,0.0,0.0,0.0,1.0,[],[],[],[],[]",
+    ]
+    assert metrics_text.splitlines() == [
+        'field,labeled cases,field-present cases,TN,precision (micro),recall (micro),F1 score (micro),'
+        'F2 score (micro),specificity,cor,inc,mis,spu,par',
+        'exceptions,4,,,,,,,,,,,,',
+        'site,3,2.0,1.0,0.5,0.5,0.5,0.5,1.0,1.0,1.0,0.0,0.0,',
+        'grade,0,0.0,0.0,,,,,,0.0,0.0,0.0,0.0,',
+        'stage,3,2.0,1.0,0.75,0.75,0.75,0.75,1.0,1.0,0.0,0.0,0.0,1.0',
+    ]
+
+    # in memory: every derived cell of the unlabelled case and of the unlabelled field is missing
+    derived = [c for c in results.columns if c.split(': ')[0] in ('Cor', 'Inc', 'Mis', 'Spu', 'Par', 'TN')]
+    assert results.loc['c2', derived].isna().all()
+    assert results[[c for c in derived if 'grade' in c]].isna().all().all()
+    assert results[[c for c in derived if 'grade' not in c]].drop(index='c2').notna().all().all()
+    # the counts of the field nobody labelled are numeric columns all the same
+    counts = [c for c in derived if not c.endswith(' items')]
+    assert [str(results[c].dtype) for c in counts] == ['float64'] * len(counts)
+    assert set(counts) <= set(results.select_dtypes('number').columns)
+    assert metrics.set_index('field').loc['grade', ['precision (micro)', 'recall (micro)', 'specificity']].isna().all()
+
+
+def _frame_with_an_unlabelled_case(kind):
+    """Two cases, the second with no label for 'a': (frame, fields)."""
+    if kind == 'text':
+        return pd.DataFrame({'a': ['x', None], 'Res: a': ['x', 'y']}), ['a']
+    if kind == 'numeric':
+        return pd.DataFrame({'a': [1.0, float('nan')], 'Res: a': [1.0, 2.0]}), ['a']
+    if kind == 'binary':
+        return pd.DataFrame({'a': [True, None], 'Res: a': [True, False]}), ['a']
+    return pd.DataFrame({'note': ['n0', 'n1'], 'a': ['x', None], 'Res: a': ['x', 'y'],
+                         'flag': [True, False], 'Res: flag': [True, True],
+                         'drugs': [['d'], ['d']], 'Res: drugs': [['d'], []]}), ['a', 'flag', 'drugs']
+
+
+@pytest.mark.parametrize('kind', ['text', 'numeric', 'binary', 'mixed'])
+def test_comparison_callback_can_calculate_with_undefined_counts(kind):
+    """The counts of a case with no label are NaN on the row a comparison_callback gets,
+    whatever else the frame holds, so adding and comparing them gives NaN and False instead
+    of raising. The `items` cells of such a case are None."""
+    df, fields = _frame_with_an_unlabelled_case(kind)
+    counts = ['TP: a', 'TN: a', 'FP: a', 'FN: a'] if kind == 'binary' else \
+             ['Cor: a', 'Inc: a', 'Mis: a', 'Spu: a', 'TN: a']
+    seen = {}
+
+    def callback(row, i, raw_text_column_name):
+        seen[i] = {
+            'cells': [_cell(row[c]) for c in counts],
+            'sum': _cell(row[counts[0]] + row[counts[1]]),
+            'positive': [bool(row[c] > 0) for c in counts],
+            'missing': [bool(pd.isna(row[c])) for c in counts],
+            'items': [_cell(row[c]) for c in row.index if c.endswith('a items')],
+        }
+        row['counted: a'] = sum(row[c] for c in counts)
+
+    res_df = v.compare_results_all(df, fields, comparison_callback=callback)
+
+    assert seen[1]['cells'] == ['float:nan'] * len(counts)
+    assert seen[1]['sum'] == 'float:nan'
+    assert seen[1]['positive'] == [False] * len(counts)
+    assert seen[1]['missing'] == [True] * len(counts)
+    assert seen[1]['items'] == ([] if kind == 'binary' else ['NoneType:None'] * 4)
+    # the labelled case holds plain counts
+    assert seen[0]['cells'] == ['int:1'] + ['int:0'] * (len(counts) - 1)
+    assert seen[0]['missing'] == [False] * len(counts)
+
+    assert [_cell(x) for x in res_df['counted: a'].tolist()] == ['float:1.0', 'float:nan']
+    assert [str(res_df[c].dtype) for c in counts] == ['float64'] * len(counts)
+
+
+# --- duplicate column names ---------------------------------------------------------------
+
+def _frame_with_duplicate_columns(duplicated):
+    df = pd.DataFrame([['n0', 'm0', 'x', 'x', 'k0'], ['n1', 'm1', 'y', 'z', 'k1']])
+    df.columns = {
+        'unscored': ['note', 'note', 'a', 'Res: a', 'other'],
+        'label': ['a', 'a', 'b', 'Res: a', 'Res: b'],
+        'result': ['a', 'b', 'Res: a', 'Res: a', 'Res: b'],
+        'several': ['note', 'note', 'a', 'Res: a', 'Res: a'],
+    }[duplicated]
+    return df
+
+
+@pytest.mark.parametrize('duplicated, named', [
+    ('unscored', "['note']"), ('label', "['a']"), ('result', "['Res: a']"), ('several', "['note', 'Res: a']"),
+])
+@pytest.mark.parametrize('through_validate', [False, True])
+def test_duplicate_column_names_are_refused(duplicated, named, through_validate):
+    """A frame with a column name used twice is not scored, whichever column it is, by
+    either entry point: the error names every duplicated name once."""
+    df = _frame_with_duplicate_columns(duplicated)
+    with pytest.raises(ValueError) as error:
+        if through_validate:
+            v.validate(df, ['a'], None)
+        else:
+            v.compare_results_all(df, ['a'])
+    assert str(error.value) == f'Please remove duplicate column names: {named}'
+
+
+def test_duplicate_column_names_are_refused_before_structuring():
+    """validate reports duplicate column names before it calls structure_callback."""
+    calls = []
+    df = _frame_with_duplicate_columns('unscored').drop(columns=['Res: a'])
+
+    with pytest.raises(ValueError, match='Please remove duplicate column names'):
+        v.validate(df, ['a'], lambda row, i, raw_text_column_name: calls.append(i) or {'a': 'x'})
+    assert calls == []
+
+
+@pytest.mark.parametrize('case', ['ints', 'bools', 'every case labelled'])
+def test_bootstrap_matches_key_by_key_assignment(monkeypatch, case):
+    """bootstrap_CI resamples the results frame and aggregates each sample with get_metrics:
+    the intervals are identical to those from results made by key-by-key assignment."""
+    make_frame, fields, hierarchy = _NOT_APPLICABLE_CASES[case]
+    df, same_df = make_frame(), make_frame()
+    results = v.compare_results_all(df, fields, hierarchy=hierarchy)
+    with monkeypatch.context() as patched:
+        _key_by_key(patched)
+        expected_results = v.compare_results_all(same_df, fields, hierarchy=hierarchy)
+
+    actual = v.bootstrap_CI(results, fields, n_bootstrap=40)
+    expected = v.bootstrap_CI(expected_results, fields, n_bootstrap=40)
+    assert _frame_signature(actual) == _frame_signature(expected)
+    assert list(actual['field'])[1:-1] == fields
 
 
 # --- cost ---------------------------------------------------------------------------------
@@ -493,9 +766,8 @@ def test_rows_are_not_grown_one_cell_at_a_time(monkeypatch, with_lists):
     is exact, the same on every machine, and off by the number of fields when the defect is
     back.
 
-    A row may still be grown a fixed number of times (a value that changes the row's dtype
-    is written straight to it), which is why the bound is on the *increase*: six times the
-    fields must add less than one growth per case.
+    The bound is on the *increase*: six times the fields must add less than one growth per
+    case.
     """
     rows = 12
     narrow_frame = _frame_with_copies(1, rows, with_lists)
@@ -509,7 +781,7 @@ def test_rows_are_not_grown_one_cell_at_a_time(monkeypatch, with_lists):
     # The count does see key-by-key growth: the reference grows a row at least once for
     # each field the wide frame adds.
     with monkeypatch.context() as patched:
-        patched.setattr(v, '_RowCells', _KeyByKeyCells)
+        _key_by_key(patched)
         key_by_key_narrow = _labels_added_one_at_a_time(patched, *narrow_frame)
         key_by_key_wide = _labels_added_one_at_a_time(patched, *wide_frame)
     assert key_by_key_wide - key_by_key_narrow >= rows * added_fields

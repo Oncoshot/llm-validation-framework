@@ -458,6 +458,7 @@ llm-validation-framework/
 | **"Missing fields"** | Verify `fields` parameter contains column names that exist in your DataFrame |
 | **"have no result column to score"** / **"were not scored"** | Make `structure_callback` return a key named exactly as each field in `fields` (or score the field in a `comparison_callback`), or remove the field from `fields` |
 | **"Duplicate index"** | Use `df.reset_index(drop=True)` or ensure your DataFrame index has unique values |
+| **"Please remove duplicate column names"** | Rename or drop the columns named in the message so every column name is unique |
 | **Import/dependency errors** | Run `pip install -r requirements.txt` and verify Python 3.11+ |
 | **Slow performance** | Enable parallel processing with `max_workers=None` and `use_threads=True` for LLM API calls |
 
