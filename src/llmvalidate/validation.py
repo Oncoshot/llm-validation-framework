@@ -64,6 +64,28 @@ def calculate_binary_metrics(TP, FP, FN, TN):
 
     return precision, recall, f1_score, f2_score, accuracy, specificity
 
+def _raise_on_duplicate_columns(df):
+    """Raises ValueError naming the column names 'df' has more than once.
+
+    A row is scored by column name, so with a name used twice there is no telling which of
+    the columns a label, a result or a count belongs to.
+    """
+    duplicated = df.columns[df.columns.duplicated()].unique().tolist()
+    if duplicated:
+        raise ValueError(f"Please remove duplicate column names: {duplicated}")
+
+
+def _row_cells(row):
+    """The cells of 'row' by column, each value exactly as the row holds it.
+
+    A NumPy scalar stays the NumPy scalar it is (`row.to_dict()` would turn it into a Python
+    number): `np.float32(0.1)` equals the prediction `0.1`, while the Python float it
+    converts to, `0.10000000149011612`, does not. A missing value likewise stays the
+    `pd.NA`, NaN or None it is.
+    """
+    return dict(zip(row.index, row.array))
+
+
 def compare_results_all(df, fields, hierarchy={}, comparison_callback=None, raw_text_column_name: str = "raw_text"):
     """ For each case from df calls and for each field from 'fields' compares results with 'Res: '+field
         and adds columns 'Inc: '+field, 'Cor: '+field, 'Mis: '+field, 'Spu: '+field, 'Par: '+field
@@ -83,7 +105,14 @@ def compare_results_all(df, fields, hierarchy={}, comparison_callback=None, raw_
             'Spu: ' for Spurious
             'Par: ' for Partial (only when the field has a hierarchy entry)
             'TN: ' for True Negative (scalar fields only; not defined for list fields)
+        A count that is not defined for a case (the case has no label for the field) is NaN,
+        and so is a per-case score with nothing to divide by; the '... items' cell of such
+        a case is None.
+
+        Raises ValueError if 'df' has duplicate column names.
     """
+
+    _raise_on_duplicate_columns(df)
 
     fields = [f for f in fields if f in df] #ignore fields which are not in columns (they may be added later by comparison_callback)
 
@@ -117,14 +146,19 @@ def compare_results_all(df, fields, hierarchy={}, comparison_callback=None, raw_
     modified_rows = []
     # Iterate over the rows of the DataFrame
     for i, row in df.iterrows():
+        # The cells of the row by column: the input cells, then every derived cell in the
+        # order it is first set. They are collected in a dict and the row is built from it
+        # once: a dict takes a new key in constant time, where a pandas Series is rebuilt,
+        # so the cost of a cell does not depend on how wide the row is.
+        cells = _row_cells(row)
 
         for field in fields:
-            expected = row[field]
+            expected = cells[field]
 
-            if 'Res: ' + field not in row:
+            if 'Res: ' + field not in cells:
                 continue
 
-            actual = row['Res: ' + field]
+            actual = cells['Res: ' + field]
 
             # Shape already validated up front; None/missing -> no hierarchy for this field.
             field_hierarchy = hierarchy.get(field) or {}
@@ -147,10 +181,10 @@ def compare_results_all(df, fields, hierarchy={}, comparison_callback=None, raw_
                         res['Correct'], res['Partial'], res['Incorrect'], res['Spurious'], res['Missing'], TN_case
                     )
 
-                    row['Precision: ' + field] = precision
-                    row['Recall: ' + field] = recall
-                    row['F1 score: ' + field] = f1_score
-                    row['F2 score: ' + field] = f2_score
+                    cells['Precision: ' + field] = precision
+                    cells['Recall: ' + field] = recall
+                    cells['F1 score: ' + field] = f1_score
+                    cells['F2 score: ' + field] = f2_score
 
                     if not field_hierarchy:
                         #we don't want useless columns if no hierarchy for this field anyway
@@ -169,12 +203,12 @@ def compare_results_all(df, fields, hierarchy={}, comparison_callback=None, raw_
                     # None (undefined) when the case was not labeled for this field.
                     # TN is not defined for list fields (see get_metrics).
                     if res['Correct'] is None:
-                        row['TN: ' + field] = None
+                        cells['TN: ' + field] = np.nan
                         #row['TN: ' + field + ' items'] = None
                     else:
                         TN_case = 1 if (is_scalar_empty(normalize(expected))
                                         and is_scalar_empty(normalize(actual))) else 0
-                        row['TN: ' + field] = TN_case
+                        cells['TN: ' + field] = TN_case
                         # a TN case has no extracted item: the matched "item" is the
                         # no-information marker itself therefore pointless to add
                         # row['TN: ' + field + ' items'] = ['-'] if TN_case else []
@@ -182,14 +216,22 @@ def compare_results_all(df, fields, hierarchy={}, comparison_callback=None, raw_
             # Iterate over the key-value pairs in the result dictionary
             for key, value in res.items():
                 # Create a new column in the DataFrame using the key
-                # Assign the corresponding value to the column
-                row[key[:3] + ': ' + field] = value
+                # Assign the corresponding value to the column. An undefined count is stored
+                # as NaN, so that arithmetic and comparisons on it in a comparison_callback
+                # give NaN and False where None would raise.
+                cells[key[:3] + ': ' + field] = np.nan if value is None else value
 
             # Iterate over the key-value pairs in the result items dictionary
             for key, value in res_items.items():
                 # Create a new column in the DataFrame using the key
                 # Assign the corresponding value to the column
-                row[key[:3] + ': ' + field + ' items'] = value
+                cells[key[:3] + ': ' + field + ' items'] = value
+
+        # The callback gets the finished row: the input columns followed by every cell
+        # derived above, each value as it was read or set (an input cell keeps its type, a
+        # count stays an int whatever else the row holds). It may read it, overwrite cells
+        # and add its own.
+        row = pd.Series(cells, dtype=object, name=i)
 
         if comparison_callback:
             comparison_callback(row, i, raw_text_column_name)
@@ -284,6 +326,21 @@ def _confidence_column(field, columns):
             if parent in columns:
                 return parent
     return None
+
+
+def _fields_without_scores(columns, fields):
+    """Fields from 'fields' that `get_metrics` cannot aggregate from 'columns'.
+
+    `get_metrics` reads a field's counts unguarded: 'TP: ', 'FP: ' and 'FN: ' when a
+    'TP: ' column exists for it, otherwise 'Cor: ', 'Mis: ' and 'Spu: '. A field lacking
+    any column of its set has not been scored.
+    """
+    unscored = []
+    for field in fields:
+        prefixes = ('TP: ', 'FP: ', 'FN: ') if 'TP: ' + field in columns else ('Cor: ', 'Mis: ', 'Spu: ')
+        if any(prefix + field not in columns for prefix in prefixes):
+            unscored.append(field)
+    return unscored
 
 
 def get_metrics(res_df, fields):
@@ -898,6 +955,10 @@ def validate(source_df, fields, structure_callback, output_folder=None, drop_col
 
     - **comparison_callback (callable, optional)**:
         A callback function that will be applied to each row to generate comparison results.
+        It receives the row after the built-in scoring and may score a field itself by
+        writing that field's ``TP:``/``FP:``/``FN:`` (or ``Cor:``/``Mis:``/``Spu:``) counts
+        onto the row. On the row it receives, a built-in count that is not defined for the
+        case (no label for the field) is NaN, and the matching ``... items`` cell is None.
 
     - **hierarchy (dict, optional)**:
         A PER-FIELD nested map ``{field: {child: parent}}`` enabling partial (hierarchical)
@@ -924,6 +985,29 @@ def validate(source_df, fields, structure_callback, output_folder=None, drop_col
         - The **results** DataFrame with row-level details.
         - The **metrics** DataFrame with aggregated performance statistics.
 
+    ### Raises:
+    - **ValueError** when a scored field cannot be scored, naming every such field instead
+      of a bare ``KeyError`` raised later from inside ``get_metrics``. A field is scored
+      either by the built-in comparison, which needs its ``Res: <field>`` column, or by the
+      ``comparison_callback`` writing its counts. So:
+        - with ``comparison_callback=None``, every field must have a ``Res: <field>`` column
+          once the structuring pass is done: ``structure_callback`` must return a key named
+          exactly as the field for at least one row, and the column must not be listed in
+          ``drop_columns``. This is reported before the comparison runs;
+        - with a ``comparison_callback``, a field with no ``Res: <field>`` column is accepted
+          as long as the callback writes its counts, so this is reported after the
+          comparison, for the fields that still have none.
+      A field whose result is returned for some rows only has a ``Res: <field>`` column and
+      is scored: the rows without a result count as an empty prediction.
+    - **ValueError** / **TypeError** for the input mistakes described under the parameters
+      above (duplicate index values, missing label or result columns, ``derived_fields``
+      misuse).
+    - **ValueError** naming the fields when ``source_df`` has no rows, so that none of them
+      has a row to score. It is raised after the checks on columns and fields above, and
+      before ``structure_callback`` is called or any file is written.
+    - **ValueError** naming the duplicated names when ``source_df`` has duplicate column
+      names, or when the structuring pass leaves the results with any.
+
     ### Notes:
     - The output CSV files are saved with filenames prefixed by the current timestamp to avoid overwriting previous runs.
     - The source df should have index with unique values for proper processing.
@@ -931,6 +1015,8 @@ def validate(source_df, fields, structure_callback, output_folder=None, drop_col
 
     if source_df.index.has_duplicates:
         raise ValueError("Please remove duplicate values in index column")
+
+    _raise_on_duplicate_columns(source_df)
 
     # derived_fields is a collection of field names, so a bare string is a caller mistake:
     # it would iterate into single characters ('spans' -> 's', 'p', 'a', ...) and silently
@@ -988,6 +1074,13 @@ def validate(source_df, fields, structure_callback, output_folder=None, drop_col
         if missing_res_columns:
             raise ValueError(f"When structure_callback is None, the following result columns must be present in source_df: {missing_res_columns}")
 
+    # With no rows there is nothing to structure and nothing to score. Reported here, after
+    # the checks on columns and fields and before anything is run or written.
+    if len(source_df) == 0 and len(fields) > 0:
+        raise ValueError(
+            f"source_df has no rows, so the following fields have no rows to score: {list(fields)}"
+        )
+
     if output_folder:
         os.makedirs(output_folder, exist_ok=True)
 
@@ -1007,7 +1100,26 @@ def validate(source_df, fields, structure_callback, output_folder=None, drop_col
     # Save results
     if output_folder:
         res_df.to_csv(os.path.join(output_folder, f"{file_prefix} results.csv"))
-    
+
+    # Without a comparison_callback the built-in comparison is the only thing that scores a
+    # field, and it skips a field that has no 'Res: ' column. Such a field is already known
+    # here to end up without counts, so report it before the comparison runs. The results
+    # saved just above stay on disk to show what the structuring pass did return.
+    if comparison_callback is None:
+        fields_without_result = [
+            field for field in _fields_without_scores(res_df.columns, fields)
+            if field not in res_df.columns or 'Res: ' + field not in res_df.columns
+        ]
+        if fields_without_result:
+            raise ValueError(
+                f"The following fields have no result column to score: {fields_without_result}. "
+                "Each scored field needs a 'Res: <field>' column: structure_callback must "
+                "return a key named exactly as the field for at least one row (if every row "
+                "failed, see the 'Sys: exception' column) and the column must not be listed "
+                "in drop_columns. Otherwise remove the field from fields, or score it in a "
+                "comparison_callback"
+            )
+
     ###################################
     # Analyse the results and calculate the metrics
     res_df = compare_results_all(res_df, fields, hierarchy=hierarchy, comparison_callback=comparison_callback, raw_text_column_name=raw_text_column_name)
@@ -1021,6 +1133,20 @@ def validate(source_df, fields, structure_callback, output_folder=None, drop_col
             f"The following derived_fields are still missing after comparison: "
             f"{undelivered_derived_fields}. They were exempted from the source_df column "
             "check because comparison_callback was expected to create them during scoring"
+        )
+
+    # A comparison_callback may score a field itself, so a field with no 'Res: ' column is
+    # only known to be unscored once the callback has run on every row. Report it here:
+    # get_metrics reads the counts unguarded, so an unscored field would otherwise surface
+    # as a bare `KeyError: 'Cor: <field>'` from deep inside it.
+    unscored_fields = _fields_without_scores(res_df.columns, fields)
+    if unscored_fields:
+        raise ValueError(
+            f"The following fields were not scored: {unscored_fields}. A field is scored "
+            "from its 'Res: <field>' column, which structure_callback creates by "
+            "returning a key named exactly as the field, or by a comparison_callback "
+            "that writes its 'TP: '/'FP: '/'FN: ' (or 'Cor: '/'Mis: '/'Spu: ') counts "
+            "onto the row. Provide one of the two, or remove the field from fields"
         )
 
     # Save results
