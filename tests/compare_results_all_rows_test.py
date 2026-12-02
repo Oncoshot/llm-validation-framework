@@ -24,28 +24,15 @@ import pytest
 import llmvalidate.validation as v
 
 
-class _KeyByKeyRow(pd.Series):
-    """A row on which `compare_results_all` writes every cell with `row[key] = value`.
+def _key_by_key(patched):
+    """Makes `compare_results_all` assign cells to the pandas row, while `patched` lasts.
 
-    The function collects the cells of a row in what `row.to_dict()` returns. Here that is
+    The function collects the cells of a row in what `_row_cells(row)` returns. Here that is
     the row itself, so each cell is assigned to the pandas row, which is the reference the
     results are compared against. It is not usable in its place: each new key rebuilds the
     row.
     """
-
-    def to_dict(self):
-        return self
-
-
-def _key_by_key(patched):
-    """Makes `compare_results_all` assign cells to the pandas row, while `patched` lasts."""
-    iterrows = pd.DataFrame.iterrows
-
-    def rows(self):
-        for i, row in iterrows(self):
-            yield i, _KeyByKeyRow(row)
-
-    patched.setattr(pd.DataFrame, 'iterrows', rows)
+    patched.setattr(v, '_row_cells', lambda row: row)
 
 
 def _cell(x):
@@ -219,6 +206,24 @@ _MIXED_FIELDS = ['flag', 'stage', 'drugs', 'dx']
 _MIXED_HIERARCHY = {'stage': {'IIa': 'II'}, 'dx': {'tnbc': 'bc'}, 'drugs': None}
 
 
+def _float32_frame():
+    return pd.DataFrame({
+        'dose':      np.array([0.1, 0.5, 0.3], dtype=np.float32),
+        'Res: dose': np.array([0.1, 0.5, 0.25], dtype=np.float32),
+    })
+
+
+def _numpy_scalar_frame():
+    """NumPy scalars held in object columns: 0.1 is not exact in float32, so
+    `np.float32(0.1)` and the Python float of the same cell compare differently with 0.1."""
+    return pd.DataFrame({
+        'dose':       [np.float32(0.1), '-', np.float32(0.5), None],
+        'Res: dose':  ['0.1', '-', 0.5, '0.1'],
+        'count':      pd.Series([np.int64(2), np.int64(3), None, np.int64(1)], dtype=object),
+        'Res: count': ['2', 3.0, '1', None],
+    })
+
+
 def _datetime_frame():
     d = pd.to_datetime(['2020-01-01', '2020-01-02', '2020-01-03'])
     return pd.DataFrame({'d': d, 'Res: d': [d[0], d[0], d[2]]})
@@ -264,6 +269,8 @@ _CASES = {
     'floats': (_float_frame, ['size', 'dose'], {}),
     'ints': (_int_frame, ['n', 'm'], {}),
     'bools': (_bool_frame, ['a', 'b'], {}),
+    'float32': (_float32_frame, ['dose'], {}),
+    'numpy scalars in object columns': (_numpy_scalar_frame, ['dose', 'count'], {}),
     'datetimes': (_datetime_frame, ['d'], {}),
     'mixed': (_mixed_frame, _MIXED_FIELDS, _MIXED_HIERARCHY),
     'mixed, no hierarchy': (_mixed_frame, _MIXED_FIELDS, {}),
@@ -488,6 +495,44 @@ def test_comparison_callback_sees_the_derived_cells_of_its_row():
     # what the callback wrote is in the result
     assert res_df['Cor: stage'].tolist()[:3] == [0.0, 7.0, 0.0]
     assert res_df['cells seen'].tolist() == [len(expected_labels)] * 4
+
+
+# --- input cells ----------------------------------------------------------------------------
+
+def test_numpy_scalar_label_is_scored_as_the_stored_value():
+    """A label stored as `np.float32(0.1)` is compared as that value, not as the Python
+    float it converts to (0.10000000149011612, which is not 0.1): the case is correct
+    exactly when the stored label equals the parsed prediction."""
+    label = np.float32(0.1)
+    df = pd.DataFrame({'dose': [label, '-'], 'Res: dose': ['0.1', '-']})
+
+    res_df, metrics_df = v.validate(df, ['dose'], None)
+
+    correct = int(label == 0.1)
+    assert res_df['Cor: dose'].tolist() == [correct, 0]
+    assert res_df['Inc: dose'].tolist() == [1 - correct, 0]
+    assert res_df['TN: dose'].tolist() == [0, 1]
+    assert metrics_df.set_index('field').loc['dose', 'cor'] == correct
+    assert _cell(res_df['dose'].tolist()[0]) == _cell(label)
+
+
+@pytest.mark.parametrize('make_frame, expected', [
+    (_numpy_scalar_frame, ['float32:np.float32(0.1)', "str:'0.1'", 'int64:np.int64(2)', "str:'2'"]),
+    (_float32_frame, ['float32:np.float32(0.1)', 'float32:np.float32(0.1)']),
+    (_float_frame, ['float64:np.float64(1.0)', 'float64:np.float64(1.0)', 'float64:nan', 'float64:np.float64(1.0)']),
+    (_int_frame, ['int64:np.int64(1)', 'int64:np.int64(1)', 'int64:np.int64(5)', 'int64:np.int64(5)']),
+    (_bool_frame, ['bool:np.True_', 'bool:np.True_', 'bool:np.False_', 'bool:np.True_']),
+], ids=['numpy scalars in object columns', 'float32', 'floats', 'ints', 'bools'])
+def test_input_cells_reach_the_comparison_callback_as_stored(make_frame, expected):
+    """The input cells of the row a comparison_callback receives are the values the frame
+    holds for that case, NumPy scalars included: here those of the first case."""
+    df = make_frame()
+    seen = []
+
+    v.compare_results_all(df, [], comparison_callback=lambda row, i, raw: seen.append([_cell(x) for x in row.tolist()]))
+
+    assert seen[0] == expected
+    assert seen[0] == [_cell(df.iloc[0][c]) for c in df.columns]
 
 
 # --- not-applicable cells -----------------------------------------------------------------
