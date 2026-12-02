@@ -2,6 +2,26 @@
 
 <!-- version list -->
 
+## v1.3.1 (2026-12-02)
+
+### Bug Fixes
+
+- Build each scored row once from plain values (ONC-13242)
+  ([`ad50cb1`](https://github.com/Oncoshot/llm-validation-framework/commit/ad50cb1c5ecbb8711c84a67fc5d5636f489037ad))
+
+- Make row comparison cost independent of row width (ONC-13242)
+  ([`a479059`](https://github.com/Oncoshot/llm-validation-framework/commit/a479059eb042bf68316a211d9f87efbf474f66df))
+
+- Raise a clear ValueError when a scored field is never scored (ONC-13242)
+  ([`0d4d515`](https://github.com/Oncoshot/llm-validation-framework/commit/0d4d5156898ad08ef63c37bc95e6f9e188312e0b))
+
+- Raise a clear ValueError when the source has no rows (ONC-13242)
+  ([`eac85ac`](https://github.com/Oncoshot/llm-validation-framework/commit/eac85aceb7d81eb011ef523c587711492070b69b))
+
+- Score input cells as stored and accept a frame with no rows (ONC-13242)
+  ([`22a2b6e`](https://github.com/Oncoshot/llm-validation-framework/commit/22a2b6e036f92991dbe29f73b79a3466c1ff98d4))
+
+
 ## v1.3.0 (2026-09-03)
 
 ### Features
