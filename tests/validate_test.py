@@ -1156,3 +1156,172 @@ def test_validate_derived_field_not_created_by_callback():
             comparison_callback=_callback_that_forgets,
             derived_fields=('spans',),
         )
+
+
+# --- A scored field must end up scored: clear ValueError, not a bare KeyError (ONC-13242) ---
+
+def _two_field_source_df():
+    return pd.DataFrame({
+        'colour': ['red', 'green', 'blue'],
+        'shape': ['round', 'square', 'flat'],
+        'raw_text': ['text 0', 'text 1', 'text 2'],
+    })
+
+
+def _colour_only_structure_callback(row, i, raw_text_column_name):
+    """Returns 'colour' for every row and never returns 'shape'."""
+    return {'colour': row['colour']}, {}
+
+
+def _agg(metrics_df, field, name):
+    return metrics_df.loc[metrics_df.field == field, name].iloc[0]
+
+
+def test_validate_field_never_returned_by_structure_callback():
+    """A scored field the structure_callback returns for no row has no 'Res: ' column, so
+    nothing scores it. That is a ValueError naming the field and what to do, not the bare
+    `KeyError: 'Cor: shape'` get_metrics would raise."""
+    with pytest.raises(ValueError, match="have no result column to score") as excinfo:
+        v.validate(
+            source_df=_two_field_source_df(),
+            fields=['colour', 'shape'],
+            structure_callback=_colour_only_structure_callback,
+            output_folder=None,
+        )
+
+    message = str(excinfo.value)
+    assert "['shape']" in message      # only the field with no result is named
+    assert "structure_callback must return a key named exactly as the field" in message
+
+
+def test_validate_names_every_field_without_result_column():
+    """Every scored field with no result column is named, in the order of 'fields'."""
+    def _returns_unrelated_key(row, i, raw_text_column_name):
+        return {'size': 'big'}, {}
+
+    with pytest.raises(
+        ValueError,
+        match=r"^The following fields have no result column to score: \['colour', 'shape'\]\.",
+    ):
+        v.validate(
+            source_df=_two_field_source_df(),
+            fields=['colour', 'shape'],
+            structure_callback=_returns_unrelated_key,
+            output_folder=None,
+        )
+
+
+def test_validate_field_without_result_column_is_reported_before_comparison(monkeypatch):
+    """With no comparison_callback the missing result column is known as soon as the
+    structuring pass is done, so the comparison does not run."""
+    def _must_not_run(*args, **kwargs):
+        raise AssertionError("compare_results_all ran")
+
+    monkeypatch.setattr(v, 'compare_results_all', _must_not_run)
+
+    with pytest.raises(ValueError, match="have no result column to score"):
+        v.validate(
+            source_df=_two_field_source_df(),
+            fields=['colour', 'shape'],
+            structure_callback=_colour_only_structure_callback,
+            output_folder=None,
+        )
+
+
+def test_validate_result_column_removed_by_drop_columns():
+    """Dropping a scored field's 'Res: ' column leaves it just as unscorable."""
+    src = _two_field_source_df()
+    src['Res: colour'] = src['colour']
+    src['Res: shape'] = src['shape']
+
+    with pytest.raises(ValueError, match=r"have no result column to score: \['shape'\]"):
+        v.validate(
+            source_df=src,
+            fields=['colour', 'shape'],
+            structure_callback=None,
+            output_folder=None,
+            drop_columns=['Res: shape'],
+        )
+
+
+def test_validate_field_returned_for_some_rows_only_is_scored():
+    """A field returned for some rows only does have a 'Res: ' column, so it is scored: the
+    rows without a result count as an empty prediction (Missing)."""
+    def _shape_for_first_row_only(row, i, raw_text_column_name):
+        res = {'colour': row['colour']}
+        if i == 0:
+            res['shape'] = row['shape']
+        return res, {}
+
+    res_df, metrics_df = v.validate(
+        source_df=_two_field_source_df(),
+        fields=['colour', 'shape'],
+        structure_callback=_shape_for_first_row_only,
+        output_folder=None,
+    )
+
+    assert res_df['Cor: shape'].tolist() == [1, 0, 0]
+    assert res_df['Mis: shape'].tolist() == [0, 1, 1]
+    assert res_df['Spu: shape'].tolist() == [0, 0, 0]
+    assert _agg(metrics_df, 'shape', 'cor') == 1
+    assert _agg(metrics_df, 'shape', 'mis') == 2
+    assert _agg(metrics_df, 'shape', 'spu') == 0
+    assert _agg(metrics_df, 'shape', 'recall (micro)') == pytest.approx(1 / 3)
+    assert _agg(metrics_df, 'colour', 'cor') == 3
+
+
+def test_validate_field_without_result_column_scored_by_comparison_callback():
+    """A comparison_callback may score a field itself. Such a field needs no 'Res: ' column,
+    whether or not it is declared in derived_fields, so it is not rejected."""
+    def _scores_shape(row, i, raw_text_column_name):
+        row['TP: shape'] = 1 if i < 2 else 0
+        row['FP: shape'] = 0
+        row['FN: shape'] = 0 if i < 2 else 1
+
+    res_df, metrics_df = v.validate(
+        source_df=_two_field_source_df(),
+        fields=['colour', 'shape'],
+        structure_callback=_colour_only_structure_callback,
+        output_folder=None,
+        comparison_callback=_scores_shape,
+    )
+
+    assert 'Res: shape' not in res_df.columns
+    assert _agg(metrics_df, 'shape', 'TP') == 2
+    assert _agg(metrics_df, 'shape', 'FP') == 0
+    assert _agg(metrics_df, 'shape', 'FN') == 1
+    assert _agg(metrics_df, 'shape', 'recall (micro)') == pytest.approx(2 / 3)
+    assert _agg(metrics_df, 'colour', 'cor') == 3
+
+
+def test_validate_field_left_unscored_by_comparison_callback():
+    """With a comparison_callback a missing 'Res: ' column is not an error by itself, as the
+    callback may write the counts. When it has run and the field still has none, that is a
+    ValueError naming the field."""
+    def _scores_nothing(row, i, raw_text_column_name):
+        row['note'] = 'seen'
+
+    with pytest.raises(ValueError, match=r"^The following fields were not scored: \['shape'\]\."):
+        v.validate(
+            source_df=_two_field_source_df(),
+            fields=['colour', 'shape'],
+            structure_callback=_colour_only_structure_callback,
+            output_folder=None,
+            comparison_callback=_scores_nothing,
+        )
+
+
+def test_validate_field_partly_scored_by_comparison_callback():
+    """Counts get_metrics reads together must all be there: 'TP: ' without 'FP: '/'FN: ' is
+    reported the same way."""
+    def _writes_tp_only(row, i, raw_text_column_name):
+        row['TP: shape'] = 1
+
+    with pytest.raises(ValueError, match=r"were not scored: \['shape'\]"):
+        v.validate(
+            source_df=_two_field_source_df(),
+            fields=['colour', 'shape'],
+            structure_callback=_colour_only_structure_callback,
+            output_folder=None,
+            comparison_callback=_writes_tp_only,
+        )
